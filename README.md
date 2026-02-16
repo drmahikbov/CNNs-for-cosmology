@@ -49,7 +49,7 @@ In any case, **don't panic**, we will go through any remaining installation prob
 
 ### Miniconda installation
 
-Remember that you do not need to have anaconda **and** miniconda at the same time. Install miniconda if you want a lighter version of anaconda. To install it please follow the instructions for your operating system from [here](https://docs.conda.io/projects/conda/en/latest/user-guide/install/).  When the installation is finished, close and open a new terminal window.
+Remember that you do not need to have anaconda **and** miniconda at the same time. Install miniconda if you want a lighter version of anaconda. To install it please follow the instructions for your operating system from [here](https://www.anaconda.com/docs/getting-started/miniconda/install).  When the installation is finished, close and open a new terminal window.
 (If you are a Windows user, please look at the previous instructions on how to install a terminal)
 
 ### Create an Environment
@@ -63,7 +63,7 @@ conda env create -f environment.yml
 Note that this command will create an environment with the most recent version of Python3. If you want to pick a specific/less recent version you can add another item to the ```dependencies``` list, e.g. ```python=3.8```.
 Once your environment is created, you need to _ACTIVATE_ this environment, as:
 ```
-conda activate STAMET-FS25
+conda activate STAMET-FS26
 ```
 
 To test your setup, type `jupyter notebook` in your terminal. You will get a new tab opened in your browser. On the right top corner press `New` -> `Notebook (python 3)`. In the cell that appears when you create a new notebook, please type/copy :
@@ -81,7 +81,7 @@ If you have no clue about what to do to solve an installation error, try to goog
     
 In any case, **don't panic**, we will go through any remaining installation problems on the first exercise class.
 
-### Getting fancy with mamba
+### Even lighter installation with Mamba
 
 You might have noticed that conda is not exactly fast. If you don't want to wait much every time you create a new environment you can use [mamba](https://github.com/mamba-org/mamba).
 To install mamba follow the instructions reported in the [documentation](https://mamba.readthedocs.io/en/latest/installation.html).
@@ -94,7 +94,7 @@ Git is the tool that we use for managing the code in our repository. A very simp
 
 _Remember that you will use git to download the class repository to your computer, and to upload your exercises each class._
 
-To upload files to our [central repository](https://gitlab.ethz.ch/mdonega/STAMET_FS21), you need to add your key to your gitlab account _one time only_. Some instructions can be found [in this website](https://gitlab.ethz.ch/profile/keys). 
+To upload files to our [central repository](https://gitlab.ethz.ch/mdonega/stamet_fs26), you need to add your key to your gitlab account _one time only_. Some instructions can be found [in this website](https://gitlab.ethz.ch/profile/keys). 
 
 Quick example:
 
@@ -120,7 +120,7 @@ Your public key has been saved in /Users/Nadezda/.ssh/id_rsa.pub.
 
 3. After the previous step, a key was created in your computer. You need to copy that key to your gitlab account [in this website](https://gitlab.ethz.ch/profile/keys). To print out your key, using the same example:
 ```
-cat /Users/Nadezda/.ssh/id_rsa.pub
+cat /Users/Username/.ssh/id_rsa.pub
 ```
 this command `cat` only prints out your key which look like:
 ```
@@ -132,24 +132,24 @@ Note: in case you decide NOT to use the default name for the key (i.e. ```id_rsa
 
 After your key is properly included in your profile you can clone the repository:
 ```
-git clone git@gitlab.ethz.ch:mdonega/STAMET_FS25.git
-cd STATMET_FS25/
-git checkout -t origin/STAMET_FS25
+git clone git@gitlab.ethz.ch:mdonega/stamet_fs26.git
+cd stamet_fs26/
+git checkout -t origin/STAMET_FS26
 ```
 or, in just one step:
 ```
-git clone -b STAMET_FS25 git@gitlab.ethz.ch:mdonega/STAMET_FS25.git
-cd STAMET_FS25
+git clone -b STAMET_FS26 git@gitlab.ethz.ch:mdonega/stamet_fs26.git
+cd STAMET_FS26
 ```
-First time and every Tuesday morning get the updates:
+First time and every Monday morning get the updates:
 ```
-git pull origin STAMET_FS25
+git pull origin STAMET_FS26
 ```
 To push your project to the repository:
 ```
 git add myNotebook.ipynb
 git commit -m "my commit"
-git push origin STAMET_FS25
+git push origin STAMET_FS26
 ```
 To check the status of your repository:
 ```
