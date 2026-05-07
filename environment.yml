@@ -9,3 +9,5 @@ dependencies:
   - scikit-learn
   - jupyter
   - uncertainties
+  # setuptools>=82 removed pkg_resources; GPy / legacy stacks still import it
+  - setuptools<82

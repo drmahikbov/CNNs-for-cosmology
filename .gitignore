@@ -2,3 +2,10 @@
 **/*.pyc
 **/*.png
 **/*.pdf
+
+.vscode
+
+# presentation/ — Node & Slidev (generated / install tree)
+presentation/node_modules/
+presentation/dist/
+presentation/.slidev/
