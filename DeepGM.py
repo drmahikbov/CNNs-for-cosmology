@@ -200,8 +200,9 @@ class DeepGM():
         :param dset_design: random -> draw the parameter in the dataset random, latin -> create a latin hypercube
         :param cache_after: cache the dataset after this many iterations (repeat the dataset afer that) this can
         lead to a massive speed up once everything is cache. However, it can lead to overfitting.
+        :return: list of scalar loss values, one per training step (length n_steps when the loop completes)
         """
-
+        history = []
 
         if not use_dset:
             # graph everything
@@ -214,10 +215,12 @@ class DeepGM():
                 with tqdm(range(n_steps)) as pbar:
                     for i in pbar:
                         loss_val = single_step()
-                        pbar.set_postfix(loss_val=loss_val.numpy(), refresh=False)
+                        history.append(float(loss_val.numpy()))
+                        pbar.set_postfix(loss_val=history[-1], refresh=True)
             else:
                 for i in range(n_steps):
                     loss_val = single_step()
+                    history.append(float(loss_val.numpy()))
                     if i % 100 == 0:
                         print(loss_val)
 
@@ -279,18 +282,23 @@ class DeepGM():
                 with tqdm(dset, total=n_steps) as pbar:
                     for summaries, params in pbar:
                         loss_val = single_step(summaries, params)
-                        pbar.set_postfix(loss_val=loss_val.numpy(), refresh=False)
+                        history.append(float(loss_val.numpy()))
+                        pbar.set_postfix(loss_val=history[-1], refresh=True)
                         counter += 1
                         if counter == n_steps:
                             break
             else:
                 for summaries, params in dset:
                     loss_val = single_step(summaries, params)
+                    history.append(float(loss_val.numpy()))
+                    counter += 1
                     if counter % 100 == 0:
                         print(loss_val)
-                    counter += 1
                     if counter == n_steps:
                         break
+
+        self.loss_history_ = history
+        return history
 
     def prob_from_observation(self, params, observation):
         """
@@ -314,12 +322,11 @@ class DeepGM():
         Save the trainable parameter of the neural network
         :param path: path to save file (no suffix!)
         """
-        self.model.save(path)
+        self.model.save_weights(path)
 
     def load_model(self, path):
         """
         Load the trainable parameter of the neural network
         :param path: path to save file (same as used for save_model)
         """
-        # self.model.load_weights(path)
-        tf.keras.models.load_model(path)
+        self.model.load_weights(path)
