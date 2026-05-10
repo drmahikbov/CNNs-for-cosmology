@@ -1,6 +1,7 @@
 **/.ipynb_checkpoints/*
 **/*.pyc
 **/*.png
+!presentation/images/*.png
 **/*.pdf
 
 .vscode

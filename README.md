@@ -170,5 +170,8 @@ In addition, the following is a list of useful self-explanatory tutorials for th
  * [Python for data analysis](https://education.molssi.org/python-data-analysis/index.html): quick introduction of numpy, pandas and scipy.
  * [Jupyter Notebook: An Introduction](https://realpython.com/jupyter-notebook-introduction/): a simple introduction.
 
+## Dark matter maps notebook (`DarkMatterMaps.ipynb`)
+
+Shared inference code (parameter grids, Gaussian summary likelihood, HPD plotting, and **explicit** NumPy vs TensorFlow handcrafted summaries) lives in [`cosmo_map_inference.py`](cosmo_map_inference.py). Use **`summary_handcrafted_tf`** as `summary_generator` for `DeepGM`; use **`summary_handcrafted_numpy`** in Part 2 and **`summary_handcrafted_tf_as_numpy`** wherever you need NumPy arrays aligned with DeepGM. Avoid reusing the name `summary_stat` for two different implementations (that pattern was removed to avoid kernel-order bugs).
 
 Disclaimer: there are many of these free tutorials online. Here is just a list gathered by the teaching assistants that they find them useful. 

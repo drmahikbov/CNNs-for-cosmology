@@ -5,9 +5,11 @@ dependencies:
   - numpy
   - pandas
   - matplotlib
+  - plotly
   - scipy
   - scikit-learn
   - jupyter
+  - nbformat>=4.2
   - uncertainties
   # setuptools>=82 removed pkg_resources; GPy / legacy stacks still import it
   - setuptools<82

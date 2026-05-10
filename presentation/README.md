@@ -8,13 +8,22 @@ CNN-based representation learning.
 
 ## Quick start
 
+Use **Node.js 20.19.0 or newer** (see `.nvmrc`). Slidev depends on `oxc-parser`, which installs a **platform-specific** native binding (`@oxc-parser/binding-darwin-arm64` on Apple Silicon Macs, `@oxc-parser/binding-linux-x64-gnu` on typical Linux PCs, and so on). Those packages are **optional dependencies** of `oxc-parser`. If your Node version is **below** what they declare (`^20.19.0 || >=22.12.0`), npm may skip them and you get:
+
+`Cannot find native binding` / `Cannot find module '@oxc-parser/binding-darwin-arm64'`.
+
+A **macOS-only** entry in root `dependencies` was only a **local workaround** for old Node (20.15): it forced the Darwin binding to install on Mac but **breaks `npm install` on Linux**, so it was removed. The real fix is to **upgrade Node** (recommended), not to commit OS-specific bindings.
+
 ```bash
 cd presentation
+nvm use   # if you use nvm; installs Node from .nvmrc
 npm install
 npm run dev
 ```
 
 The deck opens in the browser on http://localhost:3030 with hot reload.
+
+If you truly cannot upgrade Node yet, try `npm install --ignore-engines` (may still be flaky; upgrading is better).
 
 ## Build / export
 

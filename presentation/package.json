@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.0.1",
   "description": "Simulation-Based Inference for Cosmological Random Fields — Slidev deck",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "dev": "slidev --open",
     "build": "slidev build",
@@ -12,9 +15,5 @@
     "@slidev/cli": "51.8.2",
     "@slidev/theme-default": "^0.25.0",
     "playwright-chromium": "^1.46.0"
-  },
-  "comment": "Direct deps below pin native bindings whose parents declare engines >= 20.19, which npm would otherwise skip on Node 20.15. Safe to remove on Node >= 20.19.",
-  "dependencies": {
-    "@oxc-parser/binding-darwin-arm64": "0.124.0"
   }
 }
