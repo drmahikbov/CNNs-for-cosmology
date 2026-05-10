@@ -19,9 +19,7 @@ favicon: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewB
 ---
 
 <!--
-Speaker note: opening slide. Wait ~5 seconds. Establish that this deck
-is about *why* the assignment is structured the way it is, not how to
-run individual cells.
+Speaker: Today I will present the statistical logic behind the assignment. The goal is not to walk through every notebook cell, but to understand why the methods are introduced in this order. We start from Gaussian random fields, where the theory is clean and the power spectrum is sufficient. Then we move toward the realistic situation, where the simulator is a black box, the field is not fully Gaussian, and we need summary statistics or learned representations to perform inference.
 -->
 
 # Simulation-Based Inference
@@ -85,10 +83,7 @@ em { color: #334155; }
 </div>
 
 <!--
-Speaker note: the deck mirrors the assignment but is organised as a
-progression from *known sufficient statistics* (Gaussian field) to
-*learned ones* (CNN), with simulation-based inference as the connective
-tissue.
+Speaker: The talk has three main parts. First, I introduce Gaussian random fields and explain why Fourier space is the natural language for them. Second, I discuss summary statistics: why we cannot work directly with all 4096 pixels, and why the assignment uses band powers and moments. Third, I explain the simulation-based inference part, where we use summaries to construct approximate likelihoods and then move toward learned summaries and neural posterior methods. The final recap will connect all the statistical concepts.
 -->
 
 ---
@@ -98,6 +93,10 @@ layout: section
 # Part I
 
 ## Gaussian Random Fields
+
+<!--
+Speaker: We begin with Gaussian random fields. This is the clean theoretical starting point of the assignment, because in this regime the full distribution is determined by second-order statistics. That is why the power spectrum plays such a central role.
+-->
 
 ---
 
@@ -140,9 +139,7 @@ pixel centre.
 </div>
 
 <!--
-Speaker note: the field is an infinite-dimensional object; the 4096 pixel
-view is a finite-dimensional projection. Statistical claims about the
-field translate to claims about the joint distribution of pixel values.
+Speaker: A random field is best thought of as a random function. Instead of having one random variable, we have one random variable at every position in space. In cosmology, the example here is a convergence map, which represents projected matter along the line of sight. Once we discretise the map on a 64 by 64 grid, the field becomes a vector in (\mathbb R^{4096}). So even though the underlying object is conceptually a function, the notebook works with finite-dimensional pixel vectors.
 -->
 
 ---
@@ -192,6 +189,10 @@ A symmetric positive-definite function on $\mathcal D \times \mathcal D$.
 Two infinite-dimensional summaries reduce the field to a tractable object.
 </div>
 
+<!--
+Speaker: A Gaussian random field is defined by the property that any finite collection of field values is jointly Gaussian. This is the field analogue of a multivariate Gaussian random vector. The crucial consequence is that the entire distribution is determined by the mean function and the covariance kernel. In the convergence map setting, we usually subtract the average, so the mean is zero, and the real object of interest is the covariance structure.
+-->
+
 ---
 
 # Stationarity and Fourier diagonalisation
@@ -228,9 +229,7 @@ For an isotropic field $P(\mathbf k) = P(\|\mathbf k\|) = P(\ell)$, where in
 cosmology we call $\ell$ the *multipole*.
 
 <!--
-Speaker note: Wiener–Khinchin: power spectrum and covariance form a
-Fourier pair. This is the same statement that makes stationary signals
-analysable in frequency space.
+Speaker: Stationarity means that the covariance only depends on separation, not on absolute position. Once we have translation invariance, Fourier modes diagonalise the covariance. This means that different Fourier modes become uncorrelated. The power spectrum (P(k)) then tells us how much variance the field has at each spatial frequency. In cosmology we usually write this frequency variable as (\ell), the multipole. This is why the assignment generates fields in Fourier space: the covariance becomes simple there.
 -->
 
 ---
@@ -280,6 +279,10 @@ different texture. Cosmological parameters $(\Omega_M, \sigma_8)$ enter
 only through $P(\ell)$.
 </div>
 
+<!--
+Speaker: This slide is just the intuition behind the power spectrum. Low frequencies correspond to large smooth structures in real space. High frequencies correspond to small-scale grain or sharp features. So when we modify the power spectrum, we modify the visual texture of the field. In the assignment, the cosmological parameters affect the power spectrum, and the power spectrum controls the random maps we generate.
+-->
+
 ---
 
 # Generating a Gaussian field — the recipe
@@ -306,8 +309,7 @@ freedom; the prefactor is a unit / discretisation conversion (degrees ↔
 radians + pixel area).
 
 <!--
-Speaker note: This is exactly the algorithm that GRF_gen.py implements
-in TF, and the assignment asks the student to re-derive in numpy.
+Speaker: This is the actual simulation recipe. We choose cosmological parameters, evaluate the power spectrum on a two-dimensional Fourier grid, draw Gaussian real and imaginary Fourier coefficients, scale them by the square root of the power spectrum, enforce Hermitian symmetry so that the inverse transform is real, and then apply the inverse FFT. The important point is that sampling a Gaussian random field is easy in Fourier space because the covariance is diagonal there.
 -->
 
 ---
@@ -338,6 +340,10 @@ structure — exists only when the field is *not* purely Gaussian.
 That is precisely the regime of interest in late-time cosmology.
 </div>
 
+<!--
+Speaker: This is the formal reason why the power spectrum is enough for a Gaussian field. For Gaussian variables, all higher-order moments are determined by pairwise covariances. Odd moments vanish and even moments factor into sums of covariance products. Therefore, if the field is Gaussian and stationary, the power spectrum contains all statistical information. Any statistic beyond the power spectrum can only add information once the field becomes non-Gaussian.
+-->
+
 ---
 layout: section
 ---
@@ -345,6 +351,10 @@ layout: section
 # Part II
 
 ## Summary Statistics
+
+<!--
+Speaker: Now we move to summary statistics. This is where the assignment begins to leave the ideal Gaussian case. Once the field is not exactly Gaussian, the power spectrum is no longer sufficient, but the full map is too high-dimensional to model directly.
+-->
 
 ---
 
@@ -385,6 +395,10 @@ chosen so that $p(\theta \mid s) \approx p(\theta \mid x)$.
 The choice of $s$ is the central modelling decision in cosmological
 parameter inference.
 </div>
+
+<!--
+Speaker: The map has 4096 pixel values, while the parameter vector has only two components. Directly estimating a likelihood or posterior involving a 4096-dimensional observation is statistically impossible with the simulation budgets we have. This is the curse of dimensionality. The practical solution is to compress the map into a low-dimensional summary statistic (s(x)), ideally preserving the information about (\theta). The entire challenge is choosing a summary that is small enough to model but informative enough for inference.
+-->
 
 ---
 
@@ -428,6 +442,10 @@ variance scaling like $P(\ell)^2$. Bartlett's trick — taking $\log$ — makes
 it approximately Gaussian and stabilises variance.
 
 </div>
+
+<!--
+Speaker: A useful analogy is audio compression. If I describe music by bass, midrange, and treble, I am not keeping the waveform, but I keep information about the frequency content. The same idea applies to images. We Fourier transform the map, group modes into radial bands, and measure average power in each band. Taking logs stabilises the variance and makes the band-power summaries closer to Gaussian. These six log-bandpowers capture spatial structure across scales.
+-->
 
 ---
 
@@ -477,6 +495,10 @@ About a 450× compression. Together the two slices ask: "what is the spatial
 arrangement?" and "what is the value distribution?".
 </div>
 
+<!--
+Speaker: The handcrafted summary combines two different views of the map. The Fourier band powers capture spatial correlations: they know what is next to what. The pixel moments ignore spatial arrangement and only look at the distribution of pixel values. These moments can detect asymmetry and heavy tails. Together, the six band powers plus standard deviation, skewness, and excess kurtosis form a nine-dimensional summary. This is a massive compression, but it preserves two complementary kinds of information.
+-->
+
 ---
 
 # Limitation of moments
@@ -516,9 +538,7 @@ all carry information that low-order moments + power spectrum miss.
 </div>
 
 <!--
-Speaker note: this is also why the assignment couples band-powers with
-moments — they pick up complementary slices, but neither is sufficient
-alone in the non-Gaussian regime.
+Speaker: The limitation is that neither family of summaries is sufficient in the non-Gaussian regime. Pixel moments do not know where pixels are located, so shuffling the image preserves them. Band powers retain spatial-frequency information but do not fully capture phase information or morphology. Therefore, two maps can agree on these summaries and still look very different. This motivates both richer handcrafted summaries and learned summaries.
 -->
 
 ---
@@ -565,6 +585,10 @@ Hence the practical interest in (a) more elaborate hand-crafted summaries
 and (b) learned summaries from data.
 </div>
 
+<!--
+Speaker: In the early universe and on very large scales, density perturbations are small, the evolution is close to linear, and Gaussianity is approximately preserved. In that regime, the power spectrum is close to sufficient. But at late times and on small scales, gravity becomes nonlinear. Modes couple, clusters and filaments form, and the field becomes non-Gaussian. This is the regime where the power spectrum alone is not enough and where summary statistics become essential.
+-->
+
 ---
 src: ./chapters/sbi-inference.md
 ---
@@ -574,6 +598,10 @@ layout: section
 ---
 
 # Recap
+
+<!--
+Speaker: This final section summarises the conceptual progression. The assignment starts from a setting where everything is analytically clean and then gradually removes assumptions until we reach simulation-based inference.
+-->
 
 ---
 
@@ -599,6 +627,10 @@ The progression is a steady relaxation of restrictive assumptions: from
 infer".
 </div>
 
+<!--
+Speaker: This diagram shows the intellectual path of the assignment. For Gaussian random fields, the power spectrum is sufficient. Once we move to non-Gaussian maps, we introduce handcrafted summaries. Then we use a Gaussian likelihood on those summaries. A Gaussian mixture relaxes that likelihood model. A CNN tries to learn the summary instead of hand-designing it. Finally, normalizing flows represent the modern SBI direction: learning flexible posterior distributions from simulations.
+-->
+
 ---
 
 # Statistical concepts you have used
@@ -618,6 +650,10 @@ regions.
 mixtures), neural (MDN, flow).
 
 </div>
+
+<!--
+Speaker: This slide lists the statistical concepts that appeared throughout the assignment. The key idea is sufficient statistics: preserving all information about the parameters. We also used posterior inference, density estimation, representation learning, amortised inference, and the curse of dimensionality. These are not isolated techniques. They all answer the same question: how do we infer low-dimensional physical parameters from high-dimensional stochastic data?
+-->
 
 <div>
 
@@ -652,6 +688,10 @@ entirely (variational inference, score matching).
 
 </div>
 
+<!--
+Speaker: The broader context is modern cosmology. Current surveys probe nonlinear regimes where the power spectrum is not sufficient. This is why field-level inference, wavelet summaries, learned representations, and simulation-based methods are now important. But as the methods become more powerful, calibration becomes harder. The main open questions are not only accuracy, but also coverage, robustness to simulator misspecification, and whether the learned uncertainty is scientifically trustworthy.
+-->
+
 <div>
 
 **Foundation models for science.** Pre-train a single representation
@@ -681,3 +721,7 @@ Questions are welcome.
   Source notebook: <code>DarkMatterMaps.ipynb</code>.<br/>
   Slides built with <a href="https://sli.dev" target="_blank">sli.dev</a>.
 </div>
+
+<!--
+Speaker: Thank you. I am happy to take questions, especially on the transition from Gaussian random fields to summary-based inference, or on why the learned summaries behave differently from the handcrafted ones.
+-->
