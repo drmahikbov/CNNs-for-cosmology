@@ -6,9 +6,12 @@ import tensorflow_probability as tfp
 
 # Hyper params
 #-------------
-# seeds
-seed_real = 37
-seed_imag = 42
+# Dedicated stateful RNG for the simulator. Unlike op-level seeds
+# (tf.random.normal(..., seed=...)), a tf.random.Generator is NOT reset by
+# tf.random.set_seed(...) calls elsewhere in a notebook, so simulation streams
+# stay independent of user-level reseeding, while `obs` (generated at import,
+# first draws of the stream) stays reproducible across sessions.
+_rng = tf.random.Generator.from_seed(37)
 
 # normalization
 skip_norm = False
@@ -51,12 +54,9 @@ def random_number_gen(batch_size):
 
 
     # Generate the random numbers with given shape and pixel narmalization
-    real_part_batch_1 = tf.random.normal(shape=shape_1, mean=0.0, stddev=1.0, dtype=tf.float32,
-                                         seed=seed_real)
-    real_part_batch_2 = tf.random.normal(shape=shape_2, mean=0.0, stddev=1.0, dtype=tf.float32,
-                                         seed=seed_real+1)
-    real_part_batch_3 = tf.random.normal(shape=shape_2, mean=0.0, stddev=1.0, dtype=tf.float32,
-                                         seed=seed_real+2)
+    real_part_batch_1 = _rng.normal(shape=shape_1, mean=0.0, stddev=1.0, dtype=tf.float32)
+    real_part_batch_2 = _rng.normal(shape=shape_2, mean=0.0, stddev=1.0, dtype=tf.float32)
+    real_part_batch_3 = _rng.normal(shape=shape_2, mean=0.0, stddev=1.0, dtype=tf.float32)
 
     # real permutation matrix
     n = ell_grid_tf.shape[0]
@@ -75,12 +75,9 @@ def random_number_gen(batch_size):
 
     # imaginary part
     # Generate the random numbers with given shape and pixel narmalization
-    imag_part_batch_1 = tf.random.normal(shape=shape_1, mean=0.0, stddev=1.0, dtype=tf.float32,
-                                         seed=seed_imag)
-    imag_part_batch_2 = tf.random.normal(shape=shape_2, mean=0.0, stddev=1.0, dtype=tf.float32,
-                                         seed=seed_imag + 1)
-    imag_part_batch_3 = tf.random.normal(shape=shape_2, mean=0.0, stddev=1.0, dtype=tf.float32,
-                                         seed=seed_imag + 2)
+    imag_part_batch_1 = _rng.normal(shape=shape_1, mean=0.0, stddev=1.0, dtype=tf.float32)
+    imag_part_batch_2 = _rng.normal(shape=shape_2, mean=0.0, stddev=1.0, dtype=tf.float32)
+    imag_part_batch_3 = _rng.normal(shape=shape_2, mean=0.0, stddev=1.0, dtype=tf.float32)
 
     # imag permutation matrix
     n = ell_grid_tf.shape[0]
@@ -238,7 +235,11 @@ def GRF_generator(params):
 
     return maps
 
-fiducial_param = np.array([[0.25, 0.84]])
+# The "observation": generated once at import, from the first draws of the
+# module RNG stream -> identical map every session, immune to later reseeding.
+# NOTE: reloading this module regenerates `obs` from the *current* RNG state;
+# never importlib.reload(GRF_gen) mid-analysis.
+fiducial_param = np.array([[0.25, 0.84]], dtype=np.float32)
 obs = GRF_generator(fiducial_param)
 
 def get_true_log_prob(observed_GRF):

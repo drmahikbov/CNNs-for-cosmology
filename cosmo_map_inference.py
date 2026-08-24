@@ -19,7 +19,37 @@ from __future__ import annotations
 
 import numpy as np
 import tensorflow as tf
+import tensorflow_probability as tfp
 from tqdm import tqdm
+
+
+def enable_gpu_memory_growth() -> list:
+    """Colab/CUDA: let TF allocate GPU memory on demand instead of all at once.
+
+    Call right after importing TF (before any op runs). Returns the visible GPUs.
+    """
+    gpus = tf.config.list_physical_devices("GPU")
+    for gpu in gpus:
+        try:
+            tf.config.experimental.set_memory_growth(gpu, True)
+        except (RuntimeError, ValueError):
+            pass  # already initialized; growth can no longer be changed
+    return gpus
+
+
+def _check_grads(grads, variables, context: str = "") -> None:
+    """Raise if any gradient is None instead of silently dropping variables.
+
+    Runs at tf.function trace time (None-ness is structural), so it costs nothing
+    per step.
+    """
+    missing = [v.name for g, v in zip(grads, variables) if g is None]
+    if missing:
+        raise ValueError(
+            f"No gradient for {missing}"
+            + (f" while training {context}" if context else "")
+            + "; a silent skip here would fake successful training."
+        )
 
 # ---------------------------------------------------------------------------
 # Prior / fiducial (same rectangle as the notebook)
@@ -193,15 +223,24 @@ def make_param_grid(
 
 
 def normalize_logp(logp_grid: np.ndarray) -> np.ndarray:
-    """log-sum-exp -> normalized prob mass per cell."""
-    p = np.exp(logp_grid - np.nanmax(logp_grid))
+    """log-sum-exp -> normalized prob mass per cell (NaN cells -> zero mass)."""
+    logp_grid = np.where(np.isnan(logp_grid), -np.inf, logp_grid)
+    p = np.exp(logp_grid - np.max(logp_grid))
     return p / p.sum()
 
 
 def hpd_levels(prob: np.ndarray, masses=(0.95, 0.68)):
     flat = np.sort(prob.ravel())[::-1]
     cdf = np.cumsum(flat) / flat.sum()
-    return sorted(flat[np.searchsorted(cdf, m)] for m in masses)
+    lvls = sorted(float(flat[np.searchsorted(cdf, m)]) for m in masses)
+    # Strictly increasing: on coarse grids / sharp posteriors the levels can
+    # collapse to the same value, which matplotlib's contour rejects.
+    out: list[float] = []
+    for lv in lvls:
+        if out and lv <= out[-1]:
+            lv = float(np.nextafter(out[-1], np.inf))
+        out.append(lv)
+    return out
 
 
 def posterior_mean(O: np.ndarray, S: np.ndarray, prob: np.ndarray) -> np.ndarray:
@@ -573,8 +612,48 @@ def _plot_posterior_3d_plotly(
 
 
 # ---------------------------------------------------------------------------
-# Gaussian summary likelihood (3.2 + Part 4)
+# Summary whitening + Gaussian summary likelihood (3.2 + Part 4)
 # ---------------------------------------------------------------------------
+
+
+def fit_summary_whitener(
+    S: np.ndarray, min_rel_eig: float = 1e-6
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit a ZCA whitener on summaries ``S`` of shape (n, d).
+
+    Returns ``(mean, W)`` (float32) such that ``(s - mean) @ W.T`` has ~identity
+    covariance. Eigenvalues of the sample covariance are floored at
+    ``min_rel_eig * max_eig`` so collapsed/near-degenerate directions (typical for
+    MSE-trained CNN latents, whose useful rank is ~dim(theta)) get *bounded*
+    inverse weight instead of exploding.
+    """
+    S = np.asarray(S, dtype=np.float64)
+    mean = S.mean(axis=0)
+    cov = np.atleast_2d(np.cov(S, rowvar=False))
+    w, V = np.linalg.eigh(cov)
+    floor = max(float(w.max()), 0.0) * min_rel_eig + 1e-300
+    w = np.maximum(w, floor)
+    W = (V / np.sqrt(w)) @ V.T
+    return mean.astype(np.float32), W.astype(np.float32)
+
+
+def apply_whitener(s, mean: np.ndarray, W: np.ndarray) -> np.ndarray:
+    """NumPy counterpart of the whitening transform: ``(s - mean) @ W.T``."""
+    s = np.asarray(s, dtype=np.float64)
+    return (np.atleast_2d(s) - mean) @ np.asarray(W, dtype=np.float64).T
+
+
+def _floored_inverse(Sigma: np.ndarray, min_rel_eig: float = 1e-8) -> np.ndarray:
+    """Symmetric inverse with eigenvalues floored at ``min_rel_eig * max_eig``.
+
+    Safer than ``np.linalg.pinv`` for ill-conditioned covariances: instead of a
+    hard rank cut, tiny (noise-dominated) directions get bounded weight.
+    """
+    Sigma = np.asarray(Sigma, dtype=np.float64)
+    w, V = np.linalg.eigh(Sigma)
+    floor = max(float(w.max()), 0.0) * min_rel_eig + 1e-300
+    w = np.maximum(w, floor)
+    return (V / w) @ V.T
 
 
 def gaussian_summary_logp_grid(
@@ -585,6 +664,8 @@ def gaussian_summary_logp_grid(
     summary_fn,
     tqdm_desc: str = "mu(theta)",
     return_mu_grid: bool = False,
+    n_cov: int | None = None,
+    mc_mean_correction: bool = True,
 ):
     """
     For each theta on ``grid``, simulate ``n_per`` maps, average summary_fn(maps),
@@ -592,14 +673,25 @@ def gaussian_summary_logp_grid(
 
     ``summary_fn(maps_np)`` must return shape (n_per, d) with d = len(s_obs).
 
+    ``mc_mean_correction`` inflates Sigma by (1 + 1/n_per) to account for the
+    Monte Carlo noise of the estimated mean mu_hat(theta). ``n_cov`` (number of
+    sims used to estimate Sigma) applies the Hartlap debiasing factor
+    (n_cov - d - 2)/(n_cov - 1) to the inverse covariance.
+
     If ``return_mu_grid`` is True, return ``(logp, mu_grid)`` with ``mu_grid`` of
     shape ``(len(grid), d)`` (same Monte Carlo means used in the likelihood).
     """
     from GRF_gen import GRF_generator
 
-    inv_Sigma = np.linalg.pinv(Sigma)
     s_obs = np.asarray(s_obs, dtype=np.float64).reshape(-1)
-    mu_grid = np.empty((len(grid), len(s_obs)))
+    d = len(s_obs)
+    Sigma_eff = np.asarray(Sigma, dtype=np.float64)
+    if mc_mean_correction:
+        Sigma_eff = Sigma_eff * (1.0 + 1.0 / n_per)
+    inv_Sigma = _floored_inverse(Sigma_eff)
+    if n_cov is not None and n_cov > d + 2:
+        inv_Sigma = inv_Sigma * (n_cov - d - 2.0) / (n_cov - 1.0)
+    mu_grid = np.empty((len(grid), d))
     for i, theta in enumerate(tqdm(grid, desc=tqdm_desc)):
         rep = np.repeat(theta[None, :], n_per, axis=0).astype(np.float32)
         maps = GRF_generator(tf.constant(rep)).numpy()
@@ -618,8 +710,13 @@ def logp_summary_grid(
     n_per: int = 1000,
     summary_fn=None,
     return_mu_grid: bool = False,
+    **kwargs,
 ):
-    """Backward-compatible name: defaults to TF handcrafted summaries (dim 9)."""
+    """Backward-compatible name: defaults to TF handcrafted summaries (dim 9).
+
+    Extra kwargs (e.g. ``n_cov``, ``mc_mean_correction``) are forwarded to
+    ``gaussian_summary_logp_grid``.
+    """
     if summary_fn is None:
         summary_fn = summary_handcrafted_tf_as_numpy
     return gaussian_summary_logp_grid(
@@ -630,6 +727,7 @@ def logp_summary_grid(
         summary_fn,
         tqdm_desc="3.2 mu(theta)",
         return_mu_grid=return_mu_grid,
+        **kwargs,
     )
 
 
@@ -836,17 +934,32 @@ def fisher_information_summary_table(
     O: np.ndarray,
     S: np.ndarray,
     labels: tuple[str, str] = ("fiducial (grid nearest)", "posterior argmax"),
+    smooth_sigma: float = 1.5,
 ) -> dict[str, dict[str, float]]:
-    """Finite-difference Fisher I ≈ J.T @ pinv(Sigma) @ J on a regular (om, s8) grid."""
+    """Finite-difference Fisher I ≈ J.T @ Sigma^-1 @ J on a regular (om, s8) grid.
+
+    ``mu_nn`` entries are Monte Carlo estimates; raw ``np.gradient`` on them is a
+    finite difference of noise. ``smooth_sigma`` (grid cells) Gaussian-smooths each
+    latent component before differentiating; set 0 to disable.
+    """
     mu_nn = np.asarray(mu_nn, dtype=np.float64)
     n_om, n_s8, m = mu_nn.shape
     if len(om) != n_om or len(s8) != n_s8:
         raise ValueError("om/s8 length must match mu_nn axes")
+    if smooth_sigma and smooth_sigma > 0:
+        try:
+            from scipy.ndimage import gaussian_filter
+
+            mu_nn = gaussian_filter(
+                mu_nn, sigma=(smooth_sigma, smooth_sigma, 0), mode="nearest"
+            )
+        except ImportError:
+            pass  # no scipy: fall back to raw (noisier) finite differences
     d_om = float(om[1] - om[0])
     d_s8 = float(s8[1] - s8[0])
     g0 = np.gradient(mu_nn, d_om, axis=0)
     g1 = np.gradient(mu_nn, d_s8, axis=1)
-    Sig_p = np.linalg.pinv(np.asarray(Sigma, dtype=np.float64))
+    Sig_p = _floored_inverse(np.asarray(Sigma, dtype=np.float64))
 
     def _report_at(i: int, j: int) -> dict[str, float]:
         J = np.column_stack([g0[i, j, :], g1[i, j, :]])
@@ -886,40 +999,60 @@ def format_fisher_table(rows: dict[str, dict[str, float]]) -> str:
 
 
 class NeuralLikelihoodEstimatorZ(tf.keras.Model):
-    """Diagonal Gaussian q_phi(z | theta): theta in R^2 -> mu(theta), log_std(theta)."""
+    """Conditional Gaussian q_phi(z | theta): theta in R^2 -> mu(theta), Sigma(theta).
+
+    ``covariance="full"`` (default) parametrizes a full Cholesky factor per theta.
+    This matters: MSE-trained CNN latents are strongly correlated (often nearly
+    collapsed onto a line), and a *diagonal* Gaussian fitting a slanted-line
+    distribution can only inflate its marginal variances until the box covers the
+    line — destroying most of the likelihood-ratio information and producing the
+    near-flat "blob" posterior. ``covariance="diag"`` keeps the old behavior.
+    """
 
     def __init__(
         self,
         z_dim: int,
         hidden_units: tuple[int, ...] = (128, 128),
         jitter: float = 1e-5,
+        covariance: str = "full",
         name: str = "nle_z",
     ):
         super().__init__(name=name)
+        if covariance not in ("full", "diag"):
+            raise ValueError("covariance must be 'full' or 'diag'")
         self.z_dim = int(z_dim)
         self.jitter = float(jitter)
+        self.covariance = covariance
+        n_scale = self.z_dim * (self.z_dim + 1) // 2 if covariance == "full" else self.z_dim
         layers_list: list[tf.keras.layers.Layer] = []
-        prev = 2
         for h in hidden_units:
             layers_list.append(tf.keras.layers.Dense(h, activation="relu"))
-            prev = h
-        layers_list.append(tf.keras.layers.Dense(2 * self.z_dim))
+        layers_list.append(tf.keras.layers.Dense(self.z_dim + n_scale))
         self._net = tf.keras.Sequential(layers_list)
 
     def call(self, theta, training=False):
         h = self._net(theta, training=training)
-        mu, raw = tf.split(h, 2, axis=-1)
-        log_std = tf.math.log(tf.nn.softplus(raw) + self.jitter)
-        return mu, log_std
+        mu = h[:, : self.z_dim]
+        raw_scale = h[:, self.z_dim :]
+        return mu, raw_scale
 
     def log_prob(self, z: tf.Tensor, theta: tf.Tensor, training: bool = False) -> tf.Tensor:
         """z, theta shape (batch, m) and (batch, 2)."""
-        mu, log_std = self(theta, training=training)
-        inv_var = tf.exp(-2.0 * log_std)
-        quad = tf.reduce_sum(inv_var * (z - mu) ** 2, axis=-1)
-        log_det = tf.reduce_sum(log_std, axis=-1)
+        mu, raw_scale = self(theta, training=training)
+        diff = z - mu
+        if self.covariance == "full":
+            L = tfp.math.fill_triangular(raw_scale)  # lower triangular (batch, m, m)
+            diag = tf.nn.softplus(tf.linalg.diag_part(L)) + self.jitter
+            L = tf.linalg.set_diag(L, diag)
+            y = tf.linalg.triangular_solve(L, diff[..., None], lower=True)[..., 0]
+            quad = tf.reduce_sum(tf.square(y), axis=-1)
+            half_log_det = tf.reduce_sum(tf.math.log(diag), axis=-1)
+        else:
+            log_std = tf.math.log(tf.nn.softplus(raw_scale) + self.jitter)
+            quad = tf.reduce_sum(tf.exp(-2.0 * log_std) * tf.square(diff), axis=-1)
+            half_log_det = tf.reduce_sum(log_std, axis=-1)
         d = float(self.z_dim)
-        return -0.5 * (quad + 2.0 * log_det + d * np.log(2.0 * np.pi))
+        return -0.5 * quad - half_log_det - 0.5 * d * np.log(2.0 * np.pi)
 
 
 def train_nle_on_cnn_z(
@@ -929,52 +1062,83 @@ def train_nle_on_cnn_z(
     grf_generator_tf,
     *,
     n_steps: int = 2000,
-    batch_size: int = 64,
+    batch_size: int = 128,
     learning_rate: float = 1e-3,
-    seed: int = 0,
+    lr_decay: bool = True,
+    clip_norm: float = 5.0,
+    z_transform=None,
     cnn_trainable: bool = False,
     progress: bool = True,
     val_every: int = 50,
     val_batch_size: int = 256,
 ) -> dict[str, list]:
-    tf.random.set_seed(int(seed))
-    cnn_encoder.trainable = bool(cnn_trainable)
-    opt = tf.keras.optimizers.Adam(learning_rate)
-    history: dict[str, list] = {
-        "step": [],
-        "train_nll": [],
-        "val_nll": [],
-    }
+    """Train q_phi(z | theta) on fresh simulations, entirely in graph mode.
 
-    def _batch(n):
-        th = param_prior.sample(n).numpy().astype(np.float32)
-        maps = grf_generator_tf(tf.constant(th)).numpy()
-        t = tf.constant(maps, dtype=tf.float32)
-        if t.shape.ndims == 3:
-            t = t[..., None]
-        z = cnn_encoder(t, training=False)
-        return tf.constant(th, dtype=tf.float32), z
+    Simulation, encoding, and the optimizer step run inside ``tf.function`` (no
+    per-step ``.numpy()`` roundtrips), so a Colab GPU is actually used. Gradients
+    are globally clipped, the LR follows a cosine decay by default, and any None
+    gradient raises instead of being silently dropped. This function no longer
+    calls ``tf.random.set_seed`` (seed once at the top of the notebook instead —
+    a library reseeding the global stream mid-run made results depend on cell
+    execution order).
+
+    ``z_transform``: optional TF-compatible callable applied to the encoder output
+    (e.g. a whitening transform); apply the identical transform to ``z_obs``
+    before ``nle_logp_grid``.
+    """
+    schedule = (
+        tf.keras.optimizers.schedules.CosineDecay(learning_rate, n_steps, alpha=0.05)
+        if lr_decay
+        else learning_rate
+    )
+    opt = tf.keras.optimizers.Adam(schedule, global_clipnorm=clip_norm)
+    history: dict[str, list] = {"step": [], "train_nll": [], "val_nll": []}
+
+    def _simulate(n: int):
+        th = tf.cast(param_prior.sample(n), tf.float32)
+        maps = grf_generator_tf(th)
+        if maps.shape.ndims == 3:
+            maps = maps[..., None]
+        return th, maps
+
+    def _encode(maps):
+        z = cnn_encoder(maps, training=False)
+        if z_transform is not None:
+            z = z_transform(z)
+        return z
+
+    if not nle_model.built:
+        nle_model(tf.zeros((1, 2)))
+    train_vars = list(nle_model.trainable_variables)
+    if cnn_trainable:
+        train_vars += list(cnn_encoder.trainable_variables)
+
+    @tf.function
+    def _train_step():
+        th, maps = _simulate(batch_size)
+        with tf.GradientTape() as tape:
+            z = _encode(maps)
+            if not cnn_trainable:
+                z = tf.stop_gradient(z)
+            nll = -tf.reduce_mean(nle_model.log_prob(z, th, training=True))
+        grads = tape.gradient(nll, train_vars)
+        _check_grads(grads, train_vars, "NLE q(z|theta)")
+        opt.apply_gradients(zip(grads, train_vars))
+        return nll
+
+    @tf.function
+    def _val_step():
+        th, maps = _simulate(val_batch_size)
+        z = _encode(maps)
+        return -tf.reduce_mean(nle_model.log_prob(z, th, training=False))
 
     it = tqdm(range(n_steps), desc="NLE train") if progress else range(n_steps)
     for step in it:
-        theta_b, z_b = _batch(batch_size)
-        with tf.GradientTape() as tape:
-            nll = -tf.reduce_mean(nle_model.log_prob(z_b, theta_b, training=True))
-        vars_ = nle_model.trainable_variables
-        if cnn_trainable:
-            vars_ = vars_ + cnn_encoder.trainable_variables
-        grads = tape.gradient(nll, vars_)
-        opt.apply_gradients(
-            [(g, v) for g, v in zip(grads, vars_) if g is not None]
-        )
+        nll = _train_step()
         if step % val_every == 0 or step == n_steps - 1:
-            th_v, z_v = _batch(val_batch_size)
-            vloss = -tf.reduce_mean(
-                nle_model.log_prob(z_v, th_v, training=False)
-            )
             history["step"].append(step)
             history["train_nll"].append(float(nll.numpy()))
-            history["val_nll"].append(float(vloss.numpy()))
+            history["val_nll"].append(float(_val_step().numpy()))
             if progress:
                 it.set_postfix(train_nll=history["train_nll"][-1], val_nll=history["val_nll"][-1])
     return history
@@ -1030,11 +1194,31 @@ def plot_nle_vs_gaussian_on_z(
 
 
 class CNNLatentRegressor(tf.keras.Model):
-    """CNN backbone -> z in R^m -> small MLP -> theta_hat in R^2 (MSE on theta_hat)."""
+    """CNN backbone -> z in R^m -> small MLP -> theta_hat (regression head).
 
-    def __init__(self, latent_dim: int, name: str = "cnn_latent_regressor"):
+    ``input_scale``: multiplies the maps at the input. Raw GRF maps have std
+    ~4e-3; unscaled, the signal pathway is tiny relative to O(1) regression
+    targets and He-initialized weights, which slows and destabilizes training.
+    Pass ~1/std(fiducial maps).
+
+    ``predict_uncertainty``: the head outputs (mu, log_var) per parameter (4
+    outputs) for a heteroscedastic Gaussian NLL loss instead of plain MSE. With
+    plain MSE, z converges to E[theta|x], which for a degenerate banana posterior
+    collapses onto a ~1-D ridge; forcing the head to also predict its uncertainty
+    makes z retain information beyond the posterior mean.
+    """
+
+    def __init__(
+        self,
+        latent_dim: int,
+        input_scale: float = 1.0,
+        predict_uncertainty: bool = False,
+        name: str = "cnn_latent_regressor",
+    ):
         super().__init__(name=name)
         self.latent_dim = int(latent_dim)
+        self.input_scale = tf.constant(float(input_scale), dtype=tf.float32)
+        self.predict_uncertainty = bool(predict_uncertainty)
         self.conv1 = tf.keras.layers.Conv2D(
             64, 3, strides=1, padding="same", activation="relu"
         )
@@ -1050,9 +1234,11 @@ class CNNLatentRegressor(tf.keras.Model):
         self.dense_mid = tf.keras.layers.Dense(64, activation="relu")
         self.z_out = tf.keras.layers.Dense(self.latent_dim, name="z_latent")
         self.head_h = tf.keras.layers.Dense(64, activation="relu")
-        self.theta_hat = tf.keras.layers.Dense(2, name="theta_hat")
+        head_dim = 4 if self.predict_uncertainty else 2
+        self.theta_hat = tf.keras.layers.Dense(head_dim, name="theta_hat")
 
     def backbone_features(self, x, training=False):
+        x = x * self.input_scale
         x = self.conv1(x, training=training)
         x = self.pool1(x, training=training)
         x = self.conv2(x, training=training)
@@ -1079,10 +1265,15 @@ class CNNLatentRegressor(tf.keras.Model):
         return self.summaries_tf(t, training=False).numpy()
 
     def predict_theta_np(self, maps_np) -> np.ndarray:
+        """Predicted theta (first two head outputs; log-variances dropped if present).
+
+        Note: if the head was trained against *normalized* targets (recommended),
+        denormalize with the same ThetaNormalizer used in training.
+        """
         t = tf.constant(np.asarray(maps_np, dtype=np.float32))
         if t.shape.ndims == 3:
             t = t[..., None]
-        return self(t, training=False).numpy()
+        return self(t, training=False).numpy()[:, :2]
 
 
 # ---------------------------------------------------------------------------
@@ -1130,13 +1321,19 @@ class ThetaNormalizer:
 def make_cnn_context_encoder(
     context_dim: int = 32,
     input_shape: tuple[int, int, int] = (64, 64, 1),
+    input_scale: float = 1.0,
     name: str = "cnn_context_encoder",
 ) -> tf.keras.Model:
-    """CNN map encoder x -> z(x), matching the notebook's Part 4 style."""
+    """CNN map encoder x -> z(x), matching the notebook's Part 4 style.
+
+    ``input_scale``: multiplies the maps at the input (use ~1/std of fiducial
+    maps; raw GRF maps have std ~4e-3, far too small for default weight inits).
+    """
 
     return tf.keras.Sequential(
         [
             tf.keras.layers.Input(shape=input_shape),
+            tf.keras.layers.Rescaling(float(input_scale)),
             tf.keras.layers.Conv2D(64, 3, padding="same", activation="relu"),
             tf.keras.layers.MaxPool2D(2),
             tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu"),
@@ -1226,6 +1423,11 @@ class CNNConditionalFlowPosterior(tf.keras.Model):
         q(theta | x) is evaluated by the change-of-variables formula.
 
     The flow acts only on theta=(Omega_M, sigma_8). It never flows the 64x64 map.
+
+    ``bounded=True`` (default) inserts a tanh squash between the coupling stack and
+    normalized theta-space, so q(theta | x) has support exactly on the prior
+    rectangle: no probability mass ever leaks outside the box, and no sample ever
+    needs clamping. ``bounded=False`` restores the old unbounded behavior.
     """
 
     param_dim = 2
@@ -1237,6 +1439,7 @@ class CNNConditionalFlowPosterior(tf.keras.Model):
         encoder: tf.keras.Model | None = None,
         hidden_units: tuple[int, ...] = (64, 64),
         normalizer: ThetaNormalizer | None = None,
+        bounded: bool = True,
         name: str = "cnn_conditional_flow_posterior",
     ):
         super().__init__(name=name)
@@ -1244,8 +1447,15 @@ class CNNConditionalFlowPosterior(tf.keras.Model):
             raise ValueError("n_transforms must be >= 1")
         self.context_dim = int(context_dim)
         self.n_transforms = int(n_transforms)
+        self.bounded = bool(bounded)
+        self._atanh_eps = 1e-5
         self.encoder = encoder or make_cnn_context_encoder(context_dim=context_dim)
         self.normalizer = normalizer or ThetaNormalizer()
+        # Context standardization (identity until set_context_normalization is
+        # called). Raw encoder outputs have arbitrary scale/offset; standardized
+        # context conditions the coupling MLPs far better.
+        self._ctx_mean = tf.constant(np.zeros((context_dim,), np.float32))
+        self._ctx_std = tf.constant(np.ones((context_dim,), np.float32))
         masks = ([1.0, 0.0], [0.0, 1.0])
         self.transforms = [
             ConditionalAffineCoupling(
@@ -1257,8 +1467,28 @@ class CNNConditionalFlowPosterior(tf.keras.Model):
             for i in range(n_transforms)
         ]
 
+    @property
+    def flow_trainable_variables(self) -> list:
+        """Trainable variables of the coupling stack only (excludes the encoder).
+
+        Use this to train the flow head on a frozen encoder *without* mutating the
+        encoder's ``trainable`` flag — flipping that flag on a shared Part-4 model
+        silently freezes it for every later notebook cell that retrains it.
+        """
+        return [v for t in self.transforms for v in t.trainable_variables]
+
+    def set_context_normalization(self, mean, std, eps: float = 1e-6) -> None:
+        """Standardize encoder outputs: context = (z - mean) / max(std, eps)."""
+        mean = np.asarray(mean, dtype=np.float32).reshape(-1)
+        std = np.maximum(np.asarray(std, dtype=np.float32).reshape(-1), eps)
+        if mean.shape != (self.context_dim,) or std.shape != (self.context_dim,):
+            raise ValueError(f"mean/std must have shape ({self.context_dim},)")
+        self._ctx_mean = tf.constant(mean)
+        self._ctx_std = tf.constant(std)
+
     def context(self, x, training: bool = False) -> tf.Tensor:
-        return self.encoder(_as_flow_maps(x), training=training)
+        z = self.encoder(_as_flow_maps(x), training=training)
+        return (z - self._ctx_mean) / self._ctx_std
 
     def _inverse(self, theta_norm: tf.Tensor, context: tf.Tensor):
         u = theta_norm
@@ -1276,17 +1506,40 @@ class CNNConditionalFlowPosterior(tf.keras.Model):
             log_det += inc
         return theta_norm, log_det
 
-    def log_prob(self, theta, x, training: bool = False) -> tf.Tensor:
-        """Physical log q_phi(theta | x), shape (batch,)."""
+    def log_prob_from_context(self, theta, context, training: bool = False) -> tf.Tensor:
+        """Physical log q_phi(theta | context), shape (batch,).
 
+        Split out from ``log_prob`` so a frozen-encoder training loop can compute
+        the context once outside the gradient tape (or under tf.stop_gradient).
+        """
         theta_norm = self.normalizer.normalize(theta)
-        context = self.context(x, training=training)
-        u, inv_log_det = self._inverse(theta_norm, context)
+        if self.bounded:
+            tn = tf.clip_by_value(
+                theta_norm, -1.0 + self._atanh_eps, 1.0 - self._atanh_eps
+            )
+            w = tf.atanh(tn)
+            # theta_norm = tanh(w)  =>  log |dw/dtheta_norm| = -log(1 - tn^2)
+            log_jac_squash = -tf.reduce_sum(tf.math.log1p(-tf.square(tn)), axis=-1)
+        else:
+            w = theta_norm
+            log_jac_squash = tf.zeros(tf.shape(theta_norm)[0], dtype=tf.float32)
+        u, inv_log_det = self._inverse(w, context)
         base_log_prob = -0.5 * tf.reduce_sum(
             tf.square(u) + tf.math.log(tf.constant(2.0 * np.pi, dtype=tf.float32)),
             axis=-1,
         )
-        return base_log_prob + inv_log_det - self.normalizer.log_abs_det_scale()
+        return (
+            base_log_prob
+            + inv_log_det
+            + log_jac_squash
+            - self.normalizer.log_abs_det_scale()
+        )
+
+    def log_prob(self, theta, x, training: bool = False) -> tf.Tensor:
+        """Physical log q_phi(theta | x), shape (batch,)."""
+
+        context = self.context(x, training=training)
+        return self.log_prob_from_context(theta, context, training=training)
 
     def nll(self, theta, x, training: bool = False) -> tf.Tensor:
         return -tf.reduce_mean(self.log_prob(theta, x, training=training))
@@ -1300,7 +1553,8 @@ class CNNConditionalFlowPosterior(tf.keras.Model):
         u_flat = tf.reshape(u, (-1, self.param_dim))
         context_rep = tf.repeat(context[None, :, :], num_samples, axis=0)
         context_flat = tf.reshape(context_rep, (-1, self.context_dim))
-        theta_norm_flat, _ = self._forward(u_flat, context_flat)
+        w_flat, _ = self._forward(u_flat, context_flat)
+        theta_norm_flat = tf.tanh(w_flat) if self.bounded else w_flat
         theta_flat = self.normalizer.denormalize(theta_norm_flat)
         theta = tf.reshape(theta_flat, (num_samples, batch_size, self.param_dim))
         return tf.transpose(theta, perm=[1, 0, 2])
@@ -1317,37 +1571,77 @@ def train_conditional_flow_posterior(
     flow_model: CNNConditionalFlowPosterior,
     param_prior,
     data_simulator,
-    n_steps: int = 1000,
-    batch_size: int = 64,
-    learning_rate: float = 1e-4,
+    n_steps: int = 4000,
+    batch_size: int = 128,
+    learning_rate: float = 1e-3,
+    lr_decay: bool = True,
+    clip_norm: float = 5.0,
+    freeze_encoder: bool = True,
     val_batch_size: int = 256,
-    val_every: int = 50,
+    val_every: int = 100,
     progress: bool = True,
 ) -> dict[str, list[float]]:
-    """Train q_phi(theta | x) with NLL: -flow.log_prob(theta, x).mean()."""
+    """Train q_phi(theta | x) with NLL: -flow.log_prob(theta, x).mean().
 
-    optimizer = tf.keras.optimizers.Adam(learning_rate)
+    Fixes over the original version:
+    - The whole step (prior sample -> simulator -> encoder -> flow -> optimizer)
+      runs inside ``tf.function``, so a Colab GPU is actually kept busy.
+    - lr 1e-3 with cosine decay (the old 1e-4 constant left the zero-initialized
+      couplings near the identity => posterior ~ base Gaussian blob).
+    - ``freeze_encoder=True`` trains only the coupling stack via
+      ``flow_model.flow_trainable_variables`` + ``tf.stop_gradient`` on the
+      context. It does NOT touch ``encoder.trainable``, so a shared Part-4
+      encoder is never silently frozen for later cells.
+    - Missing gradients raise instead of being silently dropped.
+    """
+
+    # Build all variables before collecting them.
+    theta0 = tf.cast(param_prior.sample(2), tf.float32)
+    maps0 = data_simulator(theta0)
+    flow_model.nll(theta0, maps0, training=False)
+
+    schedule = (
+        tf.keras.optimizers.schedules.CosineDecay(learning_rate, n_steps, alpha=0.05)
+        if lr_decay
+        else learning_rate
+    )
+    optimizer = tf.keras.optimizers.Adam(schedule, global_clipnorm=clip_norm)
+    train_vars = (
+        flow_model.flow_trainable_variables
+        if freeze_encoder
+        else list(flow_model.trainable_variables)
+    )
     history: dict[str, list[float]] = {"step": [], "train_nll": [], "val_nll": []}
+
+    @tf.function
+    def _train_step():
+        theta = tf.cast(param_prior.sample(batch_size), tf.float32)
+        maps = data_simulator(theta)
+        with tf.GradientTape() as tape:
+            context = flow_model.context(maps, training=not freeze_encoder)
+            if freeze_encoder:
+                context = tf.stop_gradient(context)
+            loss = -tf.reduce_mean(
+                flow_model.log_prob_from_context(theta, context, training=True)
+            )
+        grads = tape.gradient(loss, train_vars)
+        _check_grads(grads, train_vars, "CNN+Flow posterior")
+        optimizer.apply_gradients(zip(grads, train_vars))
+        return loss
+
+    @tf.function
+    def _val_step():
+        theta = tf.cast(param_prior.sample(val_batch_size), tf.float32)
+        maps = data_simulator(theta)
+        return flow_model.nll(theta, maps, training=False)
 
     iterator = tqdm(range(n_steps), desc="CNN+Flow train") if progress else range(n_steps)
     for step in iterator:
-        theta = tf.cast(param_prior.sample(batch_size), tf.float32)
-        maps = data_simulator(theta)
-
-        with tf.GradientTape() as tape:
-            loss = flow_model.nll(theta, maps, training=True)
-        grads = tape.gradient(loss, flow_model.trainable_variables)
-        optimizer.apply_gradients(
-            (g, v) for g, v in zip(grads, flow_model.trainable_variables) if g is not None
-        )
-
+        loss = _train_step()
         if step % val_every == 0 or step == n_steps - 1:
-            val_theta = tf.cast(param_prior.sample(val_batch_size), tf.float32)
-            val_maps = data_simulator(val_theta)
-            val_loss = flow_model.nll(val_theta, val_maps, training=False)
             history["step"].append(step)
             history["train_nll"].append(float(loss.numpy()))
-            history["val_nll"].append(float(val_loss.numpy()))
+            history["val_nll"].append(float(_val_step().numpy()))
             if progress:
                 iterator.set_postfix(
                     train_nll=history["train_nll"][-1],
