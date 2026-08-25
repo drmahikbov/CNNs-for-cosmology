@@ -1652,12 +1652,316 @@ def train_conditional_flow_posterior(
     return history
 
 
+class ConditionalScoreDiffusionPosterior(tf.keras.Model):
+    """Score-based diffusion posterior q_phi(theta | z(x)) — NPSE-style (Part 6).
+
+    Instead of an invertible flow, a small MLP learns the *score* of the
+    posterior under a variance-preserving noising process ("epsilon-prediction",
+    DDPM-style, trigonometric schedule alpha=cos(pi t/2), sigma=sin(pi t/2)):
+
+        w_t = alpha_t * w_0 + sigma_t * eps,   eps ~ N(0, I),
+        loss = E || eps_hat(w_t, t, z(x)) - eps ||^2.
+
+    Like the bounded flow, the model lives in w = atanh(theta_norm) space, so
+    q(theta | x) has support exactly on the prior rectangle.
+
+    Sampling and log-density use the probability-flow ODE
+        dw/dt = -(pi/2) tan(phi) w + (pi/2) sec(phi) eps_hat,  phi = pi t / 2,
+    integrated with RK4. theta is 2-D, so the instantaneous change-of-variables
+    term uses the EXACT divergence (2x2 Jacobian trace of eps_hat) — no
+    Hutchinson estimator — making the grid log-density exact up to ODE error.
+    """
+
+    param_dim = 2
+
+    def __init__(
+        self,
+        context_dim: int = 32,
+        hidden_units: tuple[int, ...] = (128, 128, 128),
+        encoder: tf.keras.Model | None = None,
+        normalizer: ThetaNormalizer | None = None,
+        n_fourier: int = 8,
+        t_min: float = 1e-3,
+        t_max: float = 0.9999,
+        n_ode_steps: int = 96,
+        name: str = "score_diffusion_posterior",
+    ):
+        super().__init__(name=name)
+        self.context_dim = int(context_dim)
+        self.t_min = float(t_min)
+        self.t_max = float(t_max)
+        self.n_ode_steps = int(n_ode_steps)
+        self._atanh_eps = 1e-5
+        self.encoder = encoder or make_cnn_context_encoder(context_dim=context_dim)
+        self.normalizer = normalizer or ThetaNormalizer()
+        self._ctx_mean = tf.constant(np.zeros((context_dim,), np.float32))
+        self._ctx_std = tf.constant(np.ones((context_dim,), np.float32))
+        # log-spaced Fourier time features: sin/cos(f * t)
+        self._freqs = tf.constant(
+            (np.pi * 2.0 ** np.arange(n_fourier)).astype(np.float32)
+        )
+        layers = [tf.keras.layers.Input(shape=(2 + 2 * n_fourier + context_dim,))]
+        for h in hidden_units:
+            layers.append(tf.keras.layers.Dense(h, activation="gelu"))
+        # Zero-init the head: eps_hat = sigma_t * w + NN(...) then starts as the
+        # EXACT solution for w ~ N(0, I) (the ODE's stationary point), so the
+        # untrained posterior is a clean squashed Gaussian and — crucially — the
+        # tails stay Gaussian wherever the residual net is small. Without this,
+        # uncontrolled score extrapolation at |w| ~ 6 gets amplified by the
+        # tanh-squash Jacobian (~e^21 at box corners) into fake boundary mass.
+        layers.append(tf.keras.layers.Dense(self.param_dim, kernel_initializer="zeros"))
+        self._net = tf.keras.Sequential(layers, name="score_net")
+
+    # -- context handling (same pattern as the flow) ---------------------------
+    @property
+    def score_trainable_variables(self) -> list:
+        """Trainable variables of the score net only (excludes the encoder)."""
+        return list(self._net.trainable_variables)
+
+    def set_context_normalization(self, mean, std, eps: float = 1e-6) -> None:
+        mean = np.asarray(mean, dtype=np.float32).reshape(-1)
+        std = np.maximum(np.asarray(std, dtype=np.float32).reshape(-1), eps)
+        if mean.shape != (self.context_dim,) or std.shape != (self.context_dim,):
+            raise ValueError(f"mean/std must have shape ({self.context_dim},)")
+        self._ctx_mean = tf.constant(mean)
+        self._ctx_std = tf.constant(std)
+
+    def context(self, x, training: bool = False) -> tf.Tensor:
+        z = self.encoder(_as_flow_maps(x), training=training)
+        return (z - self._ctx_mean) / self._ctx_std
+
+    # -- schedule + network ----------------------------------------------------
+    @staticmethod
+    def _alpha_sigma(t: tf.Tensor):
+        phi = 0.5 * np.pi * t
+        return tf.cos(phi), tf.sin(phi)
+
+    def _time_embed(self, t: tf.Tensor) -> tf.Tensor:
+        # t shape (batch, 1) -> (batch, 2 * n_fourier)
+        ang = t * self._freqs[None, :]
+        return tf.concat([tf.sin(ang), tf.cos(ang)], axis=-1)
+
+    def eps_hat(self, w: tf.Tensor, t: tf.Tensor, context: tf.Tensor) -> tf.Tensor:
+        # Residual (EDM-style) parameterization around the N(0, I) solution:
+        # for w ~ N(0, I), the ideal prediction is eps_hat = sigma_t * w.
+        h = tf.concat([w, self._time_embed(t), context], axis=-1)
+        sigma_t = tf.sin(0.5 * np.pi * t)
+        return sigma_t * w + self._net(h)
+
+    def call(self, inputs, training=False):  # build hook
+        w, t, context = inputs
+        return self.eps_hat(w, t, context)
+
+    def _theta_to_w(self, theta) -> tuple[tf.Tensor, tf.Tensor]:
+        """Physical theta -> w space; also return the log |dw/dtheta| Jacobian."""
+        theta_norm = self.normalizer.normalize(theta)
+        tn = tf.clip_by_value(theta_norm, -1.0 + self._atanh_eps, 1.0 - self._atanh_eps)
+        w = tf.atanh(tn)
+        log_jac = -tf.reduce_sum(tf.math.log1p(-tf.square(tn)), axis=-1) - \
+            self.normalizer.log_abs_det_scale()
+        return w, log_jac
+
+    def _w_to_theta(self, w: tf.Tensor) -> tf.Tensor:
+        return self.normalizer.denormalize(tf.tanh(w))
+
+    # -- training loss ---------------------------------------------------------
+    def dsm_loss(self, theta, context) -> tf.Tensor:
+        """Denoising score matching loss, mean over batch."""
+        w0, _ = self._theta_to_w(theta)
+        n = tf.shape(w0)[0]
+        t = tf.random.uniform((n, 1), self.t_min, self.t_max)
+        eps = tf.random.normal(tf.shape(w0))
+        a, s = self._alpha_sigma(t)
+        w_t = a * w0 + s * eps
+        pred = self.eps_hat(w_t, t, context)
+        return tf.reduce_mean(tf.reduce_sum(tf.square(pred - eps), axis=-1))
+
+    # -- probability-flow ODE in log-SNR time ----------------------------------
+    # In plain t the velocity carries a sec(pi t/2) factor that blows up as
+    # t -> 1, and uniform-step RK4 in the stiff region wrecks normalization.
+    # Substituting lambda = log tan(pi t / 2) (log noise-to-signal, DPM-Solver
+    # style) gives  dw/dlambda = -sin^2(phi) w + sin(phi) eps_hat,  with all
+    # coefficients bounded in [0, 1] — uniform steps in lambda are accurate.
+
+    def _lambda_bounds(self) -> tuple[float, float]:
+        lam_min = float(np.log(np.tan(0.5 * np.pi * self.t_min)))
+        lam_max = float(np.log(np.tan(0.5 * np.pi * self.t_max)))
+        return lam_min, lam_max
+
+    @staticmethod
+    def _phi_of_lambda(lam: float) -> tuple[float, float]:
+        """Return (sin phi, physical t) for lambda = log tan(phi)."""
+        phi = float(np.arctan(np.exp(lam)))
+        return float(np.sin(phi)), float(2.0 * phi / np.pi)
+
+    def _velocity(self, w: tf.Tensor, lam: float, context: tf.Tensor) -> tf.Tensor:
+        s, t_phys = self._phi_of_lambda(lam)
+        tt = tf.fill((tf.shape(w)[0], 1), tf.constant(t_phys, tf.float32))
+        e = self.eps_hat(w, tt, context)
+        return -(s * s) * w + s * e
+
+    def _velocity_and_div(self, w, lam: float, context):
+        """Velocity in lambda-time and its EXACT divergence (2-D Jacobian trace)."""
+        s, t_phys = self._phi_of_lambda(lam)
+        tt = tf.fill((tf.shape(w)[0], 1), tf.constant(t_phys, tf.float32))
+        with tf.GradientTape() as tape:
+            tape.watch(w)
+            e = self.eps_hat(w, tt, context)
+        jac = tape.batch_jacobian(e, w)  # (batch, 2, 2)
+        tr = tf.linalg.trace(jac)
+        v = -(s * s) * w + s * e
+        div = -(s * s) * 2.0 + s * tr
+        return v, div
+
+    def sample(self, x, num_samples: int) -> tf.Tensor:
+        """Posterior samples via the probability-flow ODE (RK4 in lambda-time).
+
+        Returns shape (batch, num_samples, 2), inside the prior box by
+        construction (tanh squash).
+        """
+        context = self.context(x, training=False)
+        batch_size = tf.shape(context)[0]
+        ctx = tf.reshape(
+            tf.repeat(context[None, :, :], num_samples, axis=0),
+            (-1, self.context_dim),
+        )
+        w = tf.random.normal((num_samples * batch_size, self.param_dim))
+        lam_min, lam_max = self._lambda_bounds()
+        lams = np.linspace(lam_max, lam_min, self.n_ode_steps + 1)
+        for i in range(self.n_ode_steps):
+            l0, l1 = float(lams[i]), float(lams[i + 1])
+            h = l1 - l0  # negative
+            k1 = self._velocity(w, l0, ctx)
+            k2 = self._velocity(w + 0.5 * h * k1, 0.5 * (l0 + l1), ctx)
+            k3 = self._velocity(w + 0.5 * h * k2, 0.5 * (l0 + l1), ctx)
+            k4 = self._velocity(w + h * k3, l1, ctx)
+            w = w + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        theta = tf.reshape(
+            self._w_to_theta(w), (num_samples, batch_size, self.param_dim)
+        )
+        return tf.transpose(theta, perm=[1, 0, 2])
+
+    def posterior_samples(self, x_obs, num_samples: int) -> np.ndarray:
+        samples = self.sample(x_obs, num_samples)
+        return samples[0].numpy() if samples.shape[0] == 1 else samples.numpy()
+
+    def log_prob_from_context(self, theta, context) -> tf.Tensor:
+        """Exact-divergence probability-flow log q(theta | context), shape (batch,)."""
+        w, log_jac_squash = self._theta_to_w(theta)
+        logp_acc = tf.zeros(tf.shape(w)[0], dtype=tf.float32)
+        lam_min, lam_max = self._lambda_bounds()
+        lams = np.linspace(lam_min, lam_max, self.n_ode_steps + 1)
+        for i in range(self.n_ode_steps):
+            l0, l1 = float(lams[i]), float(lams[i + 1])
+            h = l1 - l0
+            k1, d1 = self._velocity_and_div(w, l0, context)
+            k2, d2 = self._velocity_and_div(w + 0.5 * h * k1, 0.5 * (l0 + l1), context)
+            k3, d3 = self._velocity_and_div(w + 0.5 * h * k2, 0.5 * (l0 + l1), context)
+            k4, d4 = self._velocity_and_div(w + h * k3, l1, context)
+            w = w + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            logp_acc += (h / 6.0) * (d1 + 2.0 * d2 + 2.0 * d3 + d4)
+        # log p_{lam_min}(w_0) = log p_{lam_max}(w_T) + int div v dlambda
+        base = -0.5 * tf.reduce_sum(
+            tf.square(w) + tf.math.log(tf.constant(2.0 * np.pi, tf.float32)), axis=-1
+        )
+        return base + logp_acc + log_jac_squash
+
+    def log_prob(self, theta, x, training: bool = False) -> tf.Tensor:
+        context = self.context(x, training=training)
+        return self.log_prob_from_context(theta, context)
+
+
+def train_score_diffusion_posterior(
+    diff_model: ConditionalScoreDiffusionPosterior,
+    param_prior,
+    data_simulator,
+    n_steps: int = 6000,
+    batch_size: int = 128,
+    learning_rate: float = 1e-3,
+    lr_decay: bool = True,
+    clip_norm: float = 5.0,
+    freeze_encoder: bool = True,
+    val_batch_size: int = 256,
+    val_every: int = 100,
+    progress: bool = True,
+) -> dict[str, list[float]]:
+    """Train the diffusion posterior with denoising score matching.
+
+    Same conventions as ``train_conditional_flow_posterior``: fully graph-mode
+    steps (prior sample -> simulator -> encoder -> DSM loss -> optimizer),
+    cosine LR decay, global gradient clipping, ``freeze_encoder`` keeps the
+    encoder untouched via variable selection + stop_gradient (never by mutating
+    ``encoder.trainable``), and missing gradients raise.
+    """
+
+    # Build all variables before collecting them.
+    theta0 = tf.cast(param_prior.sample(2), tf.float32)
+    maps0 = data_simulator(theta0)
+    ctx0 = diff_model.context(maps0, training=False)
+    diff_model.dsm_loss(theta0, ctx0)
+
+    schedule = (
+        tf.keras.optimizers.schedules.CosineDecay(learning_rate, n_steps, alpha=0.05)
+        if lr_decay
+        else learning_rate
+    )
+    optimizer = tf.keras.optimizers.Adam(schedule, global_clipnorm=clip_norm)
+    train_vars = (
+        diff_model.score_trainable_variables
+        if freeze_encoder
+        else list(diff_model.trainable_variables)
+    )
+    history: dict[str, list[float]] = {"step": [], "train_loss": [], "val_loss": []}
+
+    @tf.function
+    def _train_step():
+        theta = tf.cast(param_prior.sample(batch_size), tf.float32)
+        maps = data_simulator(theta)
+        with tf.GradientTape() as tape:
+            context = diff_model.context(maps, training=not freeze_encoder)
+            if freeze_encoder:
+                context = tf.stop_gradient(context)
+            loss = diff_model.dsm_loss(theta, context)
+        grads = tape.gradient(loss, train_vars)
+        _check_grads(grads, train_vars, "score diffusion posterior")
+        optimizer.apply_gradients(zip(grads, train_vars))
+        return loss
+
+    @tf.function
+    def _val_step():
+        theta = tf.cast(param_prior.sample(val_batch_size), tf.float32)
+        maps = data_simulator(theta)
+        context = diff_model.context(maps, training=False)
+        return diff_model.dsm_loss(theta, context)
+
+    iterator = tqdm(range(n_steps), desc="Diffusion train") if progress else range(n_steps)
+    for step in iterator:
+        loss = _train_step()
+        if step % val_every == 0 or step == n_steps - 1:
+            history["step"].append(step)
+            history["train_loss"].append(float(loss.numpy()))
+            history["val_loss"].append(float(_val_step().numpy()))
+            if progress:
+                iterator.set_postfix(
+                    train=history["train_loss"][-1],
+                    val=history["val_loss"][-1],
+                    refresh=False,
+                )
+    return history
+
+
 def prior_bounds_diagnostic(
     theta_samples: np.ndarray,
     low: np.ndarray | None = None,
     high: np.ndarray | None = None,
+    atol: float = 1e-6,
 ) -> dict[str, float]:
-    """Return simple fractions of samples outside the physical prior rectangle."""
+    """Return simple fractions of samples outside the physical prior rectangle.
+
+    ``atol`` absorbs float32 rounding at the box boundary: tanh-squashed
+    samplers can emit values ~1e-8 past the edge purely from
+    ``tanh(w) * scale + loc`` rounding, which is not a genuine support leak.
+    """
 
     if low is None:
         low = PRIOR_LOW
@@ -1666,8 +1970,8 @@ def prior_bounds_diagnostic(
     samples = np.asarray(theta_samples, dtype=np.float32)
     low = np.asarray(low, dtype=np.float32)
     high = np.asarray(high, dtype=np.float32)
-    below = samples < low[None, :]
-    above = samples > high[None, :]
+    below = samples < (low[None, :] - atol)
+    above = samples > (high[None, :] + atol)
     outside = np.any(below | above, axis=1)
     return {
         "frac_outside": float(np.mean(outside)),
